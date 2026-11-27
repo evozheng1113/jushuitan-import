@@ -5,13 +5,17 @@
   secrets 里填 FEISHU_GROUP_NAME 可以换群。机器人被拉进别的群也不会发过去。
 - 只发文件，不写飞书表格；发送失败只提示，不影响成本、完成单和流水。
 """
+import hashlib
+import io
 import json
 import os
+import zipfile
 
 import requests
 
 BASE = "https://open.feishu.cn/open-apis"
 MAX_BYTES = 30 * 1024 * 1024  # 飞书文件消息上限
+MAX_PAGES = 50  # 查群最多翻 50 页（5000 个群），防止飞书分页出错时一直翻
 
 
 class GroupError(RuntimeError):
@@ -55,18 +59,36 @@ def _plain(name):
     return "".join(str(name or "").split())
 
 
+def content_key(data):
+    """完成单每次重新生成，压缩包里记的时间都不同，但表格内容一样；按里面各部分的内容算，认出是同一份。"""
+    digest = hashlib.sha256()
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for name in sorted(z.namelist()):
+                digest.update(name.encode() + b"\0" + z.read(name) + b"\0")
+    except (zipfile.BadZipFile, OSError, ValueError):
+        digest = hashlib.sha256(data)
+    return digest.hexdigest()
+
+
 def find_chat(headers, name=None):
     """返回 (chat_id, 群名)。只在机器人所在的群里找。"""
-    chats, token = [], None
-    while True:
+    # 群列表没读全就不发：只看到一部分群时，可能找不到目标群，或把同名群当成唯一的（Codex 2026-11-27 审查）
+    chats, token, used = [], None, set()
+    for _ in range(MAX_PAGES):
         params = {"page_size": 100}
         if token:
             params["page_token"] = token
         data = _checked(requests.get(f"{BASE}/im/v1/chats", headers=headers, params=params, timeout=20))
         chats += [(c.get("chat_id"), c.get("name") or "") for c in data.get("items") or []]
-        token = data.get("page_token")
-        if not data.get("has_more") or not token:
+        if not data.get("has_more"):
             break
+        token = data.get("page_token")
+        if not token or token in used:
+            raise GroupError("飞书群列表分页异常，没读全，这次不发")
+        used.add(token)
+    else:
+        raise GroupError("机器人所在的群太多，群列表没读全，这次不发")
     if name:
         hits = [c for c in chats if _plain(c[1]) == _plain(name)]
         if len(hits) != 1:
@@ -90,8 +112,19 @@ def send_file(headers, data, filename, chat=None):
                                 files={"file": (filename, data)}))
     if not up.get("file_key"):
         raise GroupError("上传文件没有拿到 file_key")
-    _checked(requests.post(f"{BASE}/im/v1/messages", params={"receive_id_type": "chat_id"},
-                           headers={**auth, "Content-Type": "application/json"}, timeout=30,
-                           json={"receive_id": chat_id, "msg_type": "file",
-                                 "content": json.dumps({"file_key": up["file_key"]})}))
+    # 同一个群、同名且表格内容相同的完成单用同一个 uuid：飞书 1 小时内同 uuid 只发一条。
+    # 发送超时（飞书可能已经收到）时重试一次不会重复；1 小时内重新生成同一份单子再发，也不会重复。
+    # 文件名或表格内容变了（比如改了金价重跑）就是新的一条。
+    uuid = hashlib.sha256(f"{chat_id}|{filename}|{content_key(data)}".encode()).hexdigest()[:40]
+    body = {"receive_id": chat_id, "msg_type": "file",
+            "content": json.dumps({"file_key": up["file_key"]}), "uuid": uuid}
+
+    def post():
+        return requests.post(f"{BASE}/im/v1/messages", params={"receive_id_type": "chat_id"},
+                             headers={**auth, "Content-Type": "application/json"}, timeout=30, json=body)
+    try:
+        response = post()
+    except requests.exceptions.RequestException:
+        response = post()  # 同 uuid 重试，飞书已收到的不会再发一遍
+    _checked(response)
     return chat_name
