@@ -536,6 +536,28 @@ def _find_last_batch_range(ws):
     return None
 
 
+def _buxin_order(value):
+    """订单号只去首尾空格、统一横线、合并连敲的杠：' f--11-12-1 ' → 'F-11-12-1'。
+       中间夹空格（'F-11-2 1-8'）不拼接，原样交给飞书精确查询报错，免得拼成另一张单。"""
+    s = str(value or '').strip().replace('—', '-').replace('－', '-')
+    s = re.sub(r'-+', '-', s).strip('-')
+    return s.upper() if re.fullmatch(r'[Ff]-\d{1,2}-\d{1,2}-\d+', s) else s
+
+
+def _is_buxin_order(order):
+    return bool(re.fullmatch(r'F-\d{1,2}-\d{1,2}-\d+', order or ''))
+
+
+def _buxin_tail_customer(ws, r):
+    """新格式客户名（销售-客户）在「总额/金值」右边、没有表头的列；取第一个非数字文字。"""
+    for c in range(40, min(ws.max_column, 50) + 1):
+        v = ws.cell(r, c).value
+        t = v.strip() if isinstance(v, str) else ''
+        if t and not t.startswith('=') and not re.fullmatch(r'[\d.,\s%-]+', t):
+            return t
+    return ''
+
+
 def parse_buxin(xlsx_path, au_price, pt_price):
     wb = openpyxl.load_workbook(xlsx_path, data_only=True)
     items = []
@@ -561,7 +583,13 @@ def parse_buxin(xlsx_path, au_price, pt_price):
         has_order_column = str(ws.cell(start - 2, 1).value or '').strip() == '订单号' 
         print(f"  [{sname}] 最后一批 row {start}-{end}")
         for r in range(start, end + 1):
-            kuanhao = ws.cell(row=r, column=2).value
+            # 2026-11 下旬起布心新格式：A 订单号(F-11-21-8)，B 客户常空，客户名写在总额右边无表头的列
+            order = _buxin_order(ws.cell(row=r, column=1).value) if has_order_column else ''
+            kuanhao = str(ws.cell(row=r, column=2).value or '').strip()
+            if not re.search(r'[A-Za-z\u4e00-\u9fff]', kuanhao):
+                kuanhao = ''   # B 列只写了 - 之类的占位
+            if not kuanhao and order:
+                kuanhao = _buxin_tail_customer(ws, r)   # 只有带订单号的新格式才去右边找客户名
             cert    = ws.cell(row=r, column=4).value
             ring    = ws.cell(row=r, column=5).value
             name    = ws.cell(row=r, column=6).value
@@ -578,12 +606,12 @@ def parse_buxin(xlsx_path, au_price, pt_price):
             side2_amt = _num(ws.cell(row=r, column=28).value)  # AB 副石2金额
             side_w_total = round(side1_w + side2_w, 4) if (side1_w + side2_w) > 0 else None
             if l_val <= 0: continue  # 跳过退货
-            if not str(kuanhao or '').strip(): continue
+            if not kuanhao and not order: continue
             cost_mount = math.ceil(l_val * ratio * gp + am_val)
             no += 1
             items.append({
                 'no': no, 'row': r,
-                '款号': str(kuanhao).strip(),
+                '款号': kuanhao or order,
                 '证书号': str(cert or '').strip(),
                 '条码号': '',
                 '品名': str(name or '').strip(),
@@ -597,7 +625,7 @@ def parse_buxin(xlsx_path, au_price, pt_price):
                 '_副石2金额': side2_amt,
                 '_sheet': sname,
                 '_工厂': '布心',
-                '下单单号': str(ws.cell(r, 1).value or '').strip() if has_order_column else '',
+                '下单单号': order,
                 '_布心批次': batch_date,
                 '_布心原始': {'金耗': l_val, '总额': am_val, '系数': ratio,
                             '金价': gp, '品名': str(name or '').strip(),
@@ -874,6 +902,24 @@ def _classify_stone(cert_no, attrs, item=None):
     return '天然钻石'
 
 
+_SINGLE_CERT = re.compile(r'^(?:GIA|IGI|LG)?[\s_-]*\d{6,}(?:\.0)?(?:-\d{1,2})?$', re.IGNORECASE)
+
+
+def _jst_code(it):
+    """商品编码：证书号是一张正经证书 → 证书-1（各厂一致）；
+       布心证书栏写的是「中号镭射」或两张证书「LG…/LG…」时，用 F 订单号（不加 -1），没有就留空人工补。
+       其他工厂照旧。"""
+    cert = str(it.get('证书号') or '').strip()
+    order = str(it.get('下单单号') or '').strip()
+    if it.get('_工厂') != '布心':
+        return _norm_code(cert) if cert else (it.get('条码号') or None)
+    if cert and _SINGLE_CERT.match(cert):
+        return _norm_code(cert)
+    if _is_buxin_order(order):
+        return order
+    return None
+
+
 def build_jst_row(it, gia, factory_name):
     attrs = gia.get('attrs') or {}
     cost1 = gia.get('cost1') or 0
@@ -895,7 +941,7 @@ def build_jst_row(it, gia, factory_name):
         '对称性': attrs.get('对称性'),
         '荧光': attrs.get('荧光'),
         '直径大小': None,
-        '商品编码': _norm_code(it['证书号']) if it.get('证书号') else (it.get('条码号') or None),
+        '商品编码': _jst_code(it),
         # v28.2: 猛哥场景, cost1/cost2 找不到时填 0 (结料件, 无裸钻/无散货是常态)
         # 其他厂 (黛宝/布心/二厂), None 保持空 → 让用户人工补
         '成本1': (round(cost1, 2) if cost1 > 0 else (0 if factory_name == '猛哥' else None)),

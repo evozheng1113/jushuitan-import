@@ -22,6 +22,9 @@ import re, time
 from feishu_client import FeishuClient, load_credentials
 from natural import _norm_code
 
+# 一张正经证书（与 natural._SINGLE_CERT 一致）；布心证书栏偶尔写「中号镭射」或两张证书
+_SINGLE_CERT = re.compile(r'^(?:GIA|IGI|LG)?[\s_-]*\d{6,}(?:\.0)?(?:-\d{1,2})?$', re.IGNORECASE)
+
 
 # ============ 真诚部门多维表定位 ============
 ZHENCHENG_APP_TOKEN = 'FNtHbYiW3a4dJasJJbucWlwMnlc'
@@ -472,7 +475,8 @@ def sync_zhencheng_costs(client, items, dry_run=False):
             filled_extras = []
 
             # 证书号: it['证书号'] → 用 _norm_code 归一化 (跟聚水潭商品编码同格式)
-            if cert_field and cert:
+            # 布心证书栏可能写「中号镭射」或两张证书，不是一张正经证书就不往飞书补
+            if cert_field and cert and not (is_buxin and not _SINGLE_CERT.match(cert)):
                 cur_cert = FeishuClient.get_text(existing.get(cert_field))
                 if not cur_cert or not str(cur_cert).strip():
                     payload[cert_field] = _norm_code(cert) or cert
