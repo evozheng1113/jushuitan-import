@@ -177,6 +177,14 @@ def _daibao_order_number(order):
     return value if re.fullmatch(r'D-\d{1,2}-\d{1,2}-\d+', value) else None
 
 
+def _buxin_order_number(item):
+    """布心工厂单 A 列的 F 订单号（完整保留 F 前缀、日期、尾号）；不是布心或没有就返回 None。"""
+    if item.get('_工厂') != '布心':
+        return None
+    value = str(item.get('下单单号') or '').strip()
+    return value if re.fullmatch(r'F-\d{1,2}-\d{1,2}-\d+', value) else None
+
+
 def _looks_like_order(order):
     s = str(order or '').strip()
     return bool(re.fullmatch(r'(?:ZC-E-)?\d{1,2}-\d{1,2}-\d+', s)
@@ -281,10 +289,11 @@ def sync_zhencheng_costs(client, items, dry_run=False):
     }
 
     # 黛宝模板同时含天然/培育，模板名称不决定业务表。
-    daibao_items = [it for it in items if it.get('_工厂') == '黛宝']
+    # 布心带 F 订单号的单子（2026-11 下旬起）也和别的工厂一样记在销售表，按下单单号在两张表里找唯一一条。
+    daibao_items = [it for it in items if it.get('_工厂') == '黛宝' or _buxin_order_number(it)]
     if daibao_items:
         routed = _sync_daibao_sales(client, daibao_items, dry_run)
-        other_items = [it for it in items if it.get('_工厂') != '黛宝']
+        other_items = [it for it in items if not (it.get('_工厂') == '黛宝' or _buxin_order_number(it))]
         if other_items:
             other = sync_zhencheng_costs(client, other_items, dry_run=dry_run)
             for key in ('matched', 'updated'): routed[key] += other[key]
@@ -624,9 +633,12 @@ def _sync_daibao_sales(client, items, dry_run=False):
     pending = []
     for item in items:
         no = item.get('no')
-        order = _daibao_order_number(item.get('款号') or item.get('下单编号') or item.get('单号'))
-        certs = _daibao_cert_variants(item.get('证书号') or item.get('证书编号'))
-        label = order or str(item.get('款号') or '')
+        buxin_order = _buxin_order_number(item)
+        order = buxin_order or _daibao_order_number(item.get('款号') or item.get('下单编号') or item.get('单号'))
+        # 布心有 F 订单号就只按下单单号匹配（用户 2026-12-02 定），不再拿证书去两张表各查十来种写法（太慢）
+        certs = [] if buxin_order else _daibao_cert_variants(item.get('证书号') or item.get('证书编号'))
+        label = (f"{order} {item.get('款号') or ''}".strip() if buxin_order else
+                 order or str(item.get('款号') or ''))
         detail = dict(no=no, name=label, cert=item.get('证书号') or '', status='error')
         try:
             if item.get('镶嵌成本') is None: raise ValueError('缺少镶嵌成本')
@@ -645,11 +657,15 @@ def _sync_daibao_sales(client, items, dry_run=False):
                         raise ValueError(f'{title} 单号命中但证书不一致，暂不写入')
                     cost_field = _pick_field(meta, COST_FIELD_CANDIDATES, exclude_readonly=True)
                     if not cost_field: raise ValueError(f'{title} 没有可写的镶嵌成本字段')
+                    if buxin_order:
+                        current = FeishuClient.get_number((rec.get('fields') or {}).get(cost_field))
+                        if current not in (None, 0):
+                            raise ValueError(f'{title} 这单已有镶嵌成本 {current:g}，没有覆盖，请人工核对')
                     via = f'{title}：' + ('下单单号=' + order if rid in by_order else '证书=' + str(item.get('证书号') or ''))
                     matches.append((app, table, rid, cost_field, meta, via))
             if len(matches) > 1: raise ValueError('两张销售表均命中，请核对归属，暂不写入')
             if not matches:
-                detail.update(status='not_found', reason='两张销售表均未找到准确单号或证书（已兼容 zc 标签）')
+                detail.update(status='not_found', reason='两张销售表均未找到准确单号或证书（已兼容 zc 标签、LG 前缀）')
                 result['not_found'].append(label)
                 result['details'].append(detail)
                 continue
