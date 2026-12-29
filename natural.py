@@ -15,6 +15,8 @@ from datetime import datetime
 import openpyxl
 from openpyxl.styles import PatternFill
 import requests
+from openpyxl.utils import range_boundaries, get_column_letter
+from sheet_ranges import checked_data, read_rows, sheet_bounds
 
 GIA_TOKEN = 'EkKhsOyrDhwHlDtH2vqcI0VQn1c'
 FEISHU_BASE = 'https://open.feishu.cn/open-apis'
@@ -130,6 +132,8 @@ class FeishuSheetClient:
         self._token = None
         self._token_expire = 0.0  # unix 时间戳, token 失效时间
         self._time_mod = _time_mod
+        self._sheets = {}
+        self.gia_cache = {}
 
     def _get_token(self):
         now = self._time_mod.time()
@@ -155,18 +159,36 @@ class FeishuSheetClient:
         r = requests.get(
             f'{FEISHU_BASE}/sheets/v3/spreadsheets/{token}/sheets/query',
             headers=self._headers(), timeout=10)
-        return r.json().get('data', {}).get('sheets', [])
+        sheets = checked_data(r)['sheets']
+        self._sheets[token] = sheets
+        self.gia_cache.clear()
+        return sheets
 
     def read_range(self, token, range_str):
-        r = requests.get(
-            f'{FEISHU_BASE}/sheets/v2/spreadsheets/{token}/values/{range_str}',
-            headers=self._headers(), timeout=15)
-        return r.json().get('data', {}).get('valueRange', {}).get('values', []) or []
+        sid, address = range_str.split('!', 1)
+        left, first, right, last = range_boundaries(address)
+        if None in (left, first, right, last):
+            if token not in self._sheets:
+                self.list_sheets(token)
+            count, width = sheet_bounds(self._sheets[token], sid, None)
+            first, last = first or 1, last or count
+            left, right = left or 1, right or width
+
+        def fetch(area):
+            return checked_data(requests.get(
+                f'{FEISHU_BASE}/sheets/v2/spreadsheets/{token}/values/{area}',
+                headers=self._headers(), timeout=30))
+
+        return read_rows(fetch, sid, first, last, right, left)
+
+    def read_gia(self, sheet_id):
+        if GIA_TOKEN not in self._sheets:
+            self.list_sheets(GIA_TOKEN)
+        count, width = sheet_bounds(self._sheets[GIA_TOKEN], sheet_id, 32)
+        return self.read_range(GIA_TOKEN, f'{sheet_id}!A1:{get_column_letter(width)}{count}')
 
 
 # ==================== GIA 库存查询 (自适应 layout) ====================
-_GIA_CACHE = {}
-_LAYOUT_CACHE = {}
 
 
 def _parse_layout(header):
@@ -198,18 +220,12 @@ def _parse_layout(header):
 
 
 def _load_gia_sheet(client, sheet_id):
-    """v19.10: 读取范围扩大
-       列: A→T (20列) 改为 A→AF (32列), 覆盖客户名/证书号/成本可能出现的所有列
-       行: 500 改为 2000, 一个月订货 sheet 通常几百条, 2000 足够
-    """
-    if sheet_id in _GIA_CACHE:
-        return _GIA_CACHE[sheet_id], _LAYOUT_CACHE[sheet_id]
-    header_rows = client.read_range(GIA_TOKEN, f'{sheet_id}!A1:AF1')
-    layout = _parse_layout(header_rows[0] if header_rows else [])
-    rows = client.read_range(GIA_TOKEN, f'{sheet_id}!A2:AF2000')
-    _GIA_CACHE[sheet_id] = rows
-    _LAYOUT_CACHE[sheet_id] = layout
-    return rows, layout
+    """本次查询内缓存完整的 A:AF。重新列出工作表后不可沿用旧行数或旧内容。"""
+    if sheet_id not in client.gia_cache:
+        rows = client.read_gia(sheet_id)
+        layout = _parse_layout(rows[0] if rows else [])
+        client.gia_cache[sheet_id] = (rows[1:], layout)
+    return client.gia_cache[sheet_id]
 
 
 def _reverse_name(kuanhao):

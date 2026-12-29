@@ -26,7 +26,7 @@ st.set_page_config(page_title="聚水潭入库生成", page_icon="💎", layout=
 
 st.title("💎 聚水潭入库 Excel 生成")
 st.caption("上传出货单 → 核对金价 → 生成文件或同步成本")
-st.caption("版本：2026.12.02.2 · 布心按下单单号写销售表镶嵌成本")
+st.caption("版本：2026.12.29.1 · 大表分段核对，工厂流水单独确认归档结果")
 
 # ---------------- 飞书工具 ----------------
 def _fetch_after_update(client, key, target_cost, max_wait=4):
@@ -158,6 +158,7 @@ file_context = {}
 
 def check_upload(file):
     """每份文件单独核对上传和处理记录。文件历史与成本成功状态分开；记录失败不当成首次上传。"""
+    from sheet_ranges import error_code, log_failure
     key = file_key(file)
     upload_cache = st.session_state.setdefault('_upload_checks_v3', {})
     if key not in upload_cache:
@@ -168,8 +169,11 @@ def check_upload(file):
             upload_client = FinishedProductsClient(upload_id, upload_secret)
             upload_cache[key] = check_and_record(upload_client, file.getvalue(), file.name)
         except Exception as exc:
-            upload_cache[key] = {'unknown': True, 'reason': str(exc)[:500]}
+            log_failure('registry.lookup', exc)
+            upload_cache[key] = {'unknown': True, 'reason': f'上传记录未核实（{error_code(exc)}），请重查。'}
     info = upload_cache[key]
+    if info.get('near_capacity'):
+        st.warning("网站文件记录已用到 8 万行以上。请联系维护人安排历史归档，达到 10 万行后无法继续登记。")
     if len(uploads) > 1:
         st.markdown(f"**{file.name}**")
     if info.get('unknown'):
@@ -298,6 +302,8 @@ def remember_action(event):
     if not uploaded or not feishu_ready:
         return
     info = st.session_state.get('_upload_checks_v3', {}).get(upload_key, {})
+    if info.get('unknown') or info.get('record_error') or info.get('action_record_error'):
+        return  # 只允许经办人重查后继续登记，不能用后续成功掩盖本次失败。
     try:
         from upload_registry import record_action, status_lines
         from finished_products import FinishedProductsClient
@@ -305,7 +311,9 @@ def remember_action(event):
         record_action(FinishedProductsClient(log_id, log_secret), info, uploaded.name, event)
         info.pop('action_record_error', None)
         action_status.info("\n\n".join(status_lines(info)))
-    except Exception:
+    except Exception as exc:
+        from sheet_ranges import log_failure
+        log_failure('registry.generated' if event.get('kind') == 'jst_generated' else 'registry.action', exc)
         info['action_record_error'] = True
         action_status.warning("本次操作记录未保存，状态待核对。")
 
@@ -437,6 +445,7 @@ def finish_run():
 def flush_archives():
     global uploaded, upload_key, upload_info, action_status, archive_repeat_key, current_run_id
     archive_files = {job[1]['upload_key'] for job in archive_queue}
+    pending = set()
     if archive_queue:
         st.divider()
         st.subheader("📒 写入工厂流水")
@@ -448,12 +457,14 @@ def flush_archives():
         if len(archive_files) > 1:
             st.caption(uploaded.name)
         try:
-            archive_completed(*job)
+            if not archive_completed(*job):
+                pending.add(upload_key)
         finally:
             try:
                 os.unlink(job[1])
             except OSError:
                 pass
+    return pending
 
 
 FLOW_URL = "https://icnikyg9yylq.feishu.cn/sheets/VWlWsPmI9h5YMgtmHlNcHdgHnFh"  # 所有工厂流水汇总在这一份表
@@ -461,13 +472,16 @@ FLOW_URL = "https://icnikyg9yylq.feishu.cn/sheets/VWlWsPmI9h5YMgtmHlNcHdgHnFh"  
 
 def archive_completed(data, source_path, items, factory, filename, flow):
     from factory_archive import ArchiveUncertain, LayoutIncomplete, NAMES
-    from upload_registry import ARCHIVE_BLOCKING, ARCHIVE_LABELS, archive_state, record_action, status_lines
+    from upload_registry import ARCHIVE_BLOCKING, ARCHIVE_LABELS, REGISTRY_LOCK, archive_state, record_action, status_lines
+    from sheet_ranges import error_code, log_failure
     name = NAMES.get(factory, factory)
     info = st.session_state.get('_upload_checks_v3', {}).get(upload_key, {}) if uploaded else {}
     registry = None
 
     rows = None
     bar = None
+    started = False
+    stage = 'archive.snapshot'
 
     def note(state):
         record_action(registry, info, uploaded.name, {'kind': 'archive', 'run_id': current_run_id,
@@ -477,25 +491,37 @@ def archive_completed(data, source_path, items, factory, filename, flow):
     def finish(state):
         try:
             note(state)
-        except Exception:
+            return True
+        except Exception as exc:
             # 保留 started 记录，下次按“结果未确认”处理，不会被当成没写过。
+            log_failure('registry.archive_result', exc)
+            info['action_record_error'] = True
             st.warning("流水结果记录保存失败，再次处理这个文件前请先查看工厂流水。")
+            return False
 
     try:
         from factory_archive import TOKEN, snapshot, append_archive
         from finished_products import FinishedProductsClient
+        if info.get('unknown') or info.get('record_error') or info.get('action_record_error'):
+            st.warning("登记未确认，本次未写工厂流水。完成文件可下载，请先重查处理记录，勿重复同步成本。")
+            return False
         rows = snapshot(data, source_path, items, factory, filename, flow)
+        stage = 'archive.lookup'
         app_id, app_secret = load_credentials()
         client = FinishedProductsClient(app_id, app_secret)
-        previous = archive_state(client, name, rows.batch)
-        repeat = bool(archive_repeat_key and st.session_state.get(archive_repeat_key))
-        if previous in ARCHIVE_BLOCKING and not repeat:
-            info.setdefault('archives', {})[name] = previous  # 别的页面写过时，让确认框显示出来
-            st.warning(f"这批{name}工厂单的流水{ARCHIVE_LABELS[previous]}，本次没有再写入。完成文件仍可下载。"
-                       "如确实要再写一份，先核对流水，勾选上方的确认后重新点开始。")
-            return
-        registry = client
-        note('started')  # 先留记录再写：记录失败就不写，中途断开也能被下次发现。
+        with REGISTRY_LOCK:
+            previous = archive_state(client, name, rows.batch)
+            repeat = bool(archive_repeat_key and st.session_state.get(archive_repeat_key))
+            if previous in ARCHIVE_BLOCKING and not repeat:
+                info.setdefault('archives', {})[name] = previous  # 别的页面写过时，让确认框显示出来
+                st.warning(f"这批{name}工厂单的流水{ARCHIVE_LABELS[previous]}，本次没有再写入。完成文件仍可下载。"
+                           "如确实要再写一份，先核对流水，勾选上方的确认后重新点开始。")
+                return previous == 'written'
+            registry = client
+            stage = 'registry.archive_started'
+            note('started')  # 先留记录再写：记录失败就不写，中途断开也能被下次发现。
+            started = True
+        stage = 'archive.write'
         archive_client = FinishedProductsClient(app_id, app_secret, spreadsheet_token=TOKEN)
         bar = st.progress(0.0, "正在写入工厂流水，请勿关闭或刷新页面…")
 
@@ -503,10 +529,14 @@ def archive_completed(data, source_path, items, factory, filename, flow):
             bar.progress(done / total, f"正在写入工厂流水 {done}/{total}，请勿关闭或刷新页面…")
 
         title = append_archive(archive_client, rows, factory, progress)
-        finish('written')
+        started = False  # 已写入数据，结果登记或页面展示失败都不能回写 failed。
+        confirmed = finish('written')
         bar.empty()
         link = FLOW_URL + (f"?sheet={rows.sheet_id}" if getattr(rows, "sheet_id", None) else "")
-        st.success(f"已写入工厂流水（{title}）　[打开流水]({link})")
+        if confirmed:
+            st.success(f"已写入工厂流水（{title}）　[打开流水]({link})")
+        else:
+            st.warning(f"工厂流水已写入，结果登记未确认。请勿重跑。　[打开流水核对]({link})")
         if rows.images:
             done = len(rows.images) - rows.image_failed
             if rows.image_failed:
@@ -515,17 +545,27 @@ def archive_completed(data, source_path, items, factory, filename, flow):
                 st.caption(f"图片已放进格子 {done} 张。")
         if getattr(rows, "format_fallback", False):
             st.caption("部分格式飞书不支持，已保留全部数值和其他格式。")
+        return confirmed and not getattr(rows, "image_failed", 0)
     except Exception as exc:
+        log_failure(stage, exc)
         if bar is not None:
             bar.empty()
-        if registry is not None and info.get('archives', {}).get(name) == 'started':
+        if stage == 'registry.archive_started':
+            info['action_record_error'] = True
+        if started:
             finish('layout_incomplete' if isinstance(exc, LayoutIncomplete)
                    else 'uncertain' if isinstance(exc, ArchiveUncertain) else 'failed')
         if isinstance(exc, LayoutIncomplete):
             st.session_state["archive_pending_layout"] = (exc.rows, factory, exc.first_row)
-        st.warning("工厂流水未确认归档，完成文件仍可下载。")
+        st.warning("工厂流水未确认归档，完成文件仍可下载。请先核对流水，勿重复同步成本。")
         with st.expander("查看归档原因"):
-            st.write(str(exc))
+            if isinstance(exc, LayoutIncomplete):
+                st.write(f"流水数据已写入，从第 {exc.first_row} 行起。请使用下方的「仅修复归档格式」。")
+            elif stage == 'archive.snapshot':
+                st.write(str(exc))  # 原文件的公式或批次边界提示，仅展示在当前页面。
+            else:
+                st.write(f"错误码 {error_code(exc)}。请核对工厂流水和网站文件记录。")
+        return False
 
 # Repair operates independently of Start and never invokes cost synchronization.
 with st.expander("仅修复归档格式"):
@@ -642,8 +682,8 @@ def detect_natural_factory_name(code, filename):
 
 
 # ---------------- 飞书 GIA 电子表格 客户端 (只做天然钻查询) ----------------
-@st.cache_resource
 def get_gia_client():
+    # 表格内容只在本次天然钻查询内复用，避免跨批次沿用旧行数和旧数据。
     app_id, app_secret = load_credentials()
     return natural.FeishuSheetClient(app_id, app_secret)
 
@@ -1478,10 +1518,21 @@ if st.button("🚀 开始", disabled=not uploads, type="primary"):
             st.header(f"📄 第 {number}/{len(todo)} 份：{file.name}")
         processed_keys.add(file_key(file))
         run_one()
-    flush_archives()  # 所有单子的成本都写完，最后统一写工厂流水
-    if len(todo) > 1 and refused:
-        st.warning(f"{len(todo) - len(refused)} 份处理完；{len(refused)} 份格式不对没有处理：{'、'.join(refused)}")
-    elif len(todo) > 1:
+    queued = {context['upload_key'] for _, context in archive_queue}
+    unqueued = [f for f in todo if not spots_only and f.name not in refused and file_key(f) not in queued]
+    pending = flush_archives()  # 所有单子的成本都写完，最后统一写工厂流水
+    if unqueued:
+        st.warning(f"{len(unqueued)} 份没有进入工厂流水归档，请查看对应文件的处理提示。")
+    if pending:
+        st.warning(f"完成文件可下载。{len(pending)} 份工厂流水需要核对，请查看上方提示，勿重复同步成本。")
+        if refused:
+            st.warning(f"{len(refused)} 份格式不对，没有处理。")
+    elif any(file_context.get(file_key(f), {}).get('upload_info', {}).get(k)
+             for f in todo for k in ('unknown', 'record_error', 'action_record_error')):
+        st.warning("本次有操作记录未确认，请先重查处理记录，勿重复同步成本。")
+    elif len(todo) > 1 and refused:
+        st.warning(f"{len(todo) - len(refused) - len(unqueued)} 份处理完，{len(refused)} 份格式不对没有处理。{'、'.join(refused)}")
+    elif len(todo) > 1 and not unqueued:
         st.success(f"✅ {len(todo)} 份全部处理完。")
 
 # ---------------- 本次会话历史 ----------------

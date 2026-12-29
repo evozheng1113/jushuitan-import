@@ -11,6 +11,8 @@ import time
 import openpyxl
 from openpyxl.utils.datetime import to_excel
 import requests
+from threading import Lock
+from sheet_ranges import MAX_COLS, MAX_ROWS, SheetError, confirm_write, read_rows, row_count
 
 TOKEN = "VWlWsPmI9h5YMgtmHlNcHdgHnFh"
 BASE = "https://open.feishu.cn/open-apis"
@@ -21,6 +23,7 @@ ALIASES = {"雅希": {"雅希", "广州", "广州厂", "雅希工厂"},
            "布心": {"布心", "布心工厂"}}
 # 飞书这些接口上限 100 次/秒。格式请求可重发，并行发更快；失败的再逐个补发。
 WORKERS = 16
+_FLOW_LOCK = Lock()
 GAP_ROWS = 2  # 每批之间空两行，和手工贴的 2026 工厂单一样
 _SESSION = requests.Session()
 
@@ -391,14 +394,16 @@ def same_value(got, want):
 
 
 def checked(response):
-    response.raise_for_status()
     payload = response.json()
-    if payload.get("code") != 0:
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+        raise SheetError("飞书归档接口返回状态不完整")
+    if payload["code"] != 0:
         raise ArchiveAPIError(payload.get("code"), payload.get("msg", ""))
+    response.raise_for_status()
     return payload.get("data") or {}
 
 
-def append_archive(client, rows, factory, progress=None):
+def _write_archive(client, rows, factory):
     if client.spreadsheet_token != TOKEN:
         raise ValueError("归档目标表不正确")
     factory = NAMES.get(factory, factory)
@@ -415,11 +420,12 @@ def append_archive(client, rows, factory, progress=None):
     width = max(map(len, rows))
     grid = sheet.get("grid_properties") or {}
     current_columns = grid.get("column_count")
-    if not isinstance(current_columns, int) or current_columns < 1:
+    if type(current_columns) is not int or current_columns < 1:
         raise RuntimeError(f"未能读取{sheet['title']}的列数，未追加数据")
-    if current_columns < width:
+    total_rows = row_count(sheet)
+    while current_columns < width:
         # 飞书官方增加行列接口：只在右侧添加空列，不改动已有数据。
-        extra = width - current_columns
+        extra = min(width - current_columns, MAX_COLS)
         problem = None
         try:
             expansion = checked(HTTP.post(
@@ -427,7 +433,7 @@ def append_archive(client, rows, factory, progress=None):
                 headers=client._headers(json_body=True),
                 json={"dimension": {"sheetId": sid, "majorDimension": "COLUMNS", "length": extra}},
                 timeout=30))
-            if expansion.get("addCount") != extra:
+            if type(expansion.get("addCount")) is not int or expansion["addCount"] != extra:
                 problem = "补列返回数量未确认"
         except requests.exceptions.RequestException as exc:
             response = getattr(exc, "response", None)
@@ -452,71 +458,79 @@ def append_archive(client, rows, factory, progress=None):
                 actual = latest_grid.get("column_count")
             except (requests.exceptions.RequestException, RuntimeError):
                 raise RuntimeError(f"{problem}；重新读取列数也失败，本次尚未追加流水")
-            if not isinstance(actual, int) or actual < width:
+            if type(actual) is not int or actual < current_columns + extra:
                 raise RuntimeError(f"{problem}；{sheet['title']}目前{actual}列，需要{width}列，本次尚未追加流水")
-            grid = latest_grid
-    total_rows = max(int(grid.get("row_count", 1)), 1)
-    columns = max(int(grid.get("column_count") or width), width)
-    used = last_used_row(client, sid, total_rows, columns)
+            current_columns = actual
+            total_rows = row_count(found)
+        else:
+            current_columns += extra
+    used = last_used_row(client, sid, total_rows, current_columns)
     first_row = used + GAP_ROWS + 1 if used else 1
     need = first_row + len(rows) - 1
     while total_rows < need:
         # 只在表格底部加空行，不动已有数据；这一步失败说明还没写任何流水。
-        add = min(need - total_rows, 5000)
-        checked(HTTP.post(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/dimension_range",
+        add = min(need - total_rows, MAX_ROWS)
+        reply = checked(HTTP.post(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/dimension_range",
                           headers=client._headers(json_body=True),
                           json={"dimension": {"sheetId": sid, "majorDimension": "ROWS", "length": add}}, timeout=30))
+        if type(reply.get("addCount")) is not int or reply["addCount"] != add:
+            raise SheetError("工厂流水扩行未确认，尚未写入数据", "receipt")
         total_rows += add
     # 写到指定行，不用飞书“找第一个空格”的追加方式（会插进旧数据中间）。每次不超过 5000 行、100 列。
     wrote = False
     try:
-        for top in range(0, len(rows), 5000):
-            block = rows[top:top + 5000]
-            for left in range(0, width, 100):
-                right = min(left + 100, width)
+        for top in range(0, len(rows), MAX_ROWS):
+            block = rows[top:top + MAX_ROWS]
+            for left in range(0, width, MAX_COLS):
+                right = min(left + MAX_COLS, width)
                 target = (f"{sid}!{openpyxl.utils.get_column_letter(left + 1)}{first_row + top}:"
                           f"{openpyxl.utils.get_column_letter(right)}{first_row + top + len(block) - 1}")
-                checked(HTTP.put(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/values",
+                receipt = checked(HTTP.put(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/values",
                                  headers=client._headers(json_body=True),
                                  json={"valueRange": {"range": target, "values": [r[left:right] for r in block]}},
                                  timeout=60))
+                confirm_write(receipt, target, len(block), right - left)
                 wrote = True
-    except requests.exceptions.RequestException as exc:
-        raise ArchiveUncertain("写流水的请求没有收到确认，可能已写入；请先查看工厂流水再决定是否重跑") from exc
     except ArchiveAPIError as exc:
         if wrote:
             raise ArchiveUncertain(f"流水只写入了一部分（{exc}）；请先查看工厂流水") from exc
         raise
+    except Exception as exc:
+        raise ArchiveUncertain("写流水的请求没有收到确认，可能已写入；请先查看工厂流水再决定是否重跑") from exc
     rows.first_row = first_row
     rows.sheet_id = sid
     rows.gap_above = first_row - used - 1 if used else 0  # 上一批和本批之间的空行，也要加边框
     if used:
         rows.widths = {}  # 列宽对整张表生效，表里已有内容时沿用原列宽
-    if isinstance(rows, CompletedSheetRows):
-        layout_error = None
-        tick = progress_ticker(rows, progress)
-        write_images(client, sid, rows, first_row, tick)  # 先放图，再合并（合并格放不进图）
-        try:
-            apply_layout(client, sid, rows, first_row, tick)
-        except Exception as exc:
-            layout_error = exc
-        if layout_error is not None:
-            raise LayoutIncomplete(sheet["title"], sid, first_row, rows, layout_error) from layout_error
     return sheet["title"]
+
+
+def append_archive(client, rows, factory, progress=None):
+    # 同一进程内的另一批须在本批写完数据后再找表尾，格式和图片无需占用此锁。
+    with _FLOW_LOCK:
+        title = _write_archive(client, rows, factory)
+    if isinstance(rows, CompletedSheetRows):
+        try:
+            tick = progress_ticker(rows, progress)
+            write_images(client, rows.sheet_id, rows, rows.first_row, tick)  # 先放图，再合并
+            apply_layout(client, rows.sheet_id, rows, rows.first_row, tick)
+        except Exception as exc:
+            raise LayoutIncomplete(title, rows.sheet_id, rows.first_row, rows, exc) from exc
+    return title
 
 
 def last_used_row(client, sid, total_rows, columns):
     """从表格底部往上读，找到真正有内容的最后一行（任何一列有值都算，包括图片）。
     远离主体的零散字符（整行只有一个空格、S、` 之类）是误输入，不当作最后一行。"""
-    right = openpyxl.utils.get_column_letter(min(max(columns, 1), 200))
+    def fetch(area):
+        return checked(HTTP.get(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/values/{area}",
+                                headers=client._headers(), params={"valueRenderOption": "UnformattedValue"},
+                                timeout=60))
     end = total_rows
     stray = None
     while end >= 1:
         start = max(1, end - 1999)
-        data = checked(HTTP.get(f"{BASE}/sheets/v2/spreadsheets/{TOKEN}/values/{sid}!A{start}:{right}{end}",
-                                headers=client._headers(), params={"valueRenderOption": "UnformattedValue"},
-                                timeout=60))
-        values = (data.get("valueRange") or {}).get("values") or []
+        values = read_rows(fetch, sid, start, end, columns)
         for offset in range(len(values) - 1, -1, -1):
             row = start + offset
             cells = [v for v in (values[offset] or []) if v is not None and str(v).strip()]
@@ -634,7 +648,9 @@ def apply_layout(client, sid, rows, first_row, tick=None):
         groups = []
         for index, pixels in dimensions:
             index = first_row + index - 1 if major == "ROWS" else index
-            if groups and groups[-1][1] == index-1 and groups[-1][2] == pixels:
+            limit = MAX_ROWS if major == "ROWS" else MAX_COLS
+            if (groups and groups[-1][1] == index-1 and groups[-1][2] == pixels
+                    and index - groups[-1][0] < limit):
                 groups[-1][1] = index
             else:
                 groups.append([index, index, pixels])

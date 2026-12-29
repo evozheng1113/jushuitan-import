@@ -9,6 +9,8 @@
 """
 import math
 import requests
+from openpyxl.utils import column_index_from_string
+from sheet_ranges import checked_data, read_rows, sheet_bounds
 
 FEISHU_BASE = 'https://open.feishu.cn/open-apis'
 # 默认成品新单表 (可通过 client 构造函数覆盖)
@@ -59,28 +61,34 @@ class FinishedProductsClient:
             h['Content-Type'] = 'application/json'
         return h
 
-    def find_sheet_id_by_name(self, sheet_name):
-        """v28: 按 sheet 显示名探测 sheet_id (电子表格里可能有多个 sheet)."""
+    def _sheets(self):
         r = requests.get(
             f'{FEISHU_BASE}/sheets/v3/spreadsheets/{self.spreadsheet_token}/sheets/query',
             headers=self._headers(), timeout=10)
-        data = r.json()
-        if data.get('code') != 0:
-            raise RuntimeError(f"list sheets 失败: code={data.get('code')} msg={data.get('msg')}")
-        for s in data.get('data', {}).get('sheets', []) or []:
+        return checked_data(r)['sheets']
+
+    def find_sheet_id_by_name(self, sheet_name):
+        """v28: 按 sheet 显示名探测 sheet_id (电子表格里可能有多个 sheet)."""
+        sheets = self._sheets()
+        for s in sheets:
             if s.get('title', '').strip() == sheet_name.strip():
                 return s.get('sheet_id')
         # 找不到 → 列出所有 sheet 名给出错误
-        titles = [s.get('title') for s in data.get('data', {}).get('sheets', []) or []]
+        titles = [s.get('title') for s in sheets]
         raise RuntimeError(f"没找到 sheet {sheet_name!r}. 表里现有 sheets: {titles}")
 
-    def load_all_rows(self, max_col='AZ', max_row=2000):
-        """拉全 sheet (A1:AZ2000, 覆盖 M/P 列足够), 返回二维数组"""
-        rng = f'{self.sheet_id}!A1:{max_col}{max_row}'
-        r = requests.get(
-            f'{FEISHU_BASE}/sheets/v2/spreadsheets/{self.spreadsheet_token}/values/{rng}',
-            headers=self._headers(), timeout=30)
-        return r.json().get('data', {}).get('valueRange', {}).get('values', []) or []
+    def load_all_rows(self, max_col='AZ', max_row=None):
+        """默认核对整张表的 A:AZ。保留显式上界和真实行号，读不完整时不提交任何成本。"""
+        count, width = sheet_bounds(self._sheets(), self.sheet_id, column_index_from_string(max_col))
+        if max_row is not None:
+            count = min(count, max_row)
+
+        def fetch(area):
+            return checked_data(requests.get(
+                f'{FEISHU_BASE}/sheets/v2/spreadsheets/{self.spreadsheet_token}/values/{area}',
+                headers=self._headers(), timeout=30))
+
+        return read_rows(fetch, self.sheet_id, 1, count, width)
 
     def batch_write(self, updates):
         """updates: [(row_idx, col_letter, value), ...]
@@ -103,7 +111,11 @@ class FinishedProductsClient:
                 headers=self._headers(json_body=True),
                 json={'valueRanges': batch},
                 timeout=30)
-            responses.append(r.json())
+            reply = r.json()
+            r.raise_for_status()
+            responses.append(reply)
+            if reply.get('code') != 0:
+                return {'code': reply.get('code'), 'updated_rows': i, 'responses': responses}
         return {'code': 0, 'updated_rows': len(updates), 'responses': responses}
 
     # 兼容旧调用

@@ -2,14 +2,20 @@
 import hashlib
 import io
 import json
+from threading import RLock
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 import openpyxl
 import requests
+from sheet_ranges import LOG, MAX_ROWS, SheetError, checked_data, confirm_write, log_failure, read_rows, row_count
 
 TITLE = '网站文件记录'
 BASE = 'https://open.feishu.cn/open-apis'
 HEADER = ['内容指纹', '文件名', '时间', '状态', '文件指纹']
+MAX_REGISTRY_ROWS = 100_000
+WARN_REGISTRY_ROWS = 80_000
+# Streamlit 的多个页面线程共用本模块。在同一进程内串行完成查重、占位和表尾写入。
+REGISTRY_LOCK = RLock()
 
 
 def fingerprint(data):
@@ -33,21 +39,22 @@ def fingerprint(data):
 
 def _request(client, method, suffix, **kwargs):
     response = getattr(requests, method)(BASE + suffix, headers=client._headers(json_body=True), timeout=30, **kwargs)
-    data = response.json()
-    if data.get('code') != 0:
-        raise RuntimeError(f"飞书错误 {data.get('code')}：{str(data.get('msg') or '未知错误')[:250]}")
-    return data.get('data') or {}
+    return checked_data(response)
 
 
-def _sheet(client):
+def _sheet(client, *, create=True):
     token = client.spreadsheet_token
     def lookup():
         data = _request(client, 'get', f'/sheets/v3/spreadsheets/{token}/sheets/query')
-        matches = [s for s in data.get('sheets', []) if s.get('title') == TITLE]
+        if not isinstance(data.get('sheets'), list):
+            raise SheetError('未读到工作表清单', 'invalid_read')
+        matches = [s for s in data['sheets'] if s.get('title') == TITLE]
         if len(matches) > 1: raise RuntimeError('文件记录工作表重名，请核对')
         return matches[0] if matches else None
     sheet = lookup()
     if not sheet:
+        if not create:
+            raise SheetError('文件记录工作表已变动，请重查', 'grid')
         try:
             _request(client, 'post', f'/sheets/v2/spreadsheets/{token}/sheets_batch_update',
                      json={'requests': [{'addSheet': {'properties': {'title': TITLE}}}]})
@@ -60,35 +67,99 @@ def _sheet(client):
     return sheet
 
 
-def _read(client, sheet):
-    count = int((sheet.get('grid_properties') or {}).get('row_count') or 1000)
-    if count > 100000: raise RuntimeError('文件记录过多，需归档后再核对')
-    rows = []
-    for start in range(1, count + 1, 5000):
-        rng = f"{sheet['sheet_id']}!A{start}:E{min(count, start + 4999)}"
-        data = _request(client, 'get', f'/sheets/v2/spreadsheets/{client.spreadsheet_token}/values/{quote(rng, safe="!:")}')
-        rows.extend(data.get('valueRange', {}).get('values') or [])
+def _count(sheet):
+    count = row_count(sheet)
+    width = sheet['grid_properties'].get('column_count', len(HEADER))
+    if type(width) is not int or width < len(HEADER):
+        raise SheetError('网站文件记录的列数不完整，请先核对表头', 'grid')
+    if count > MAX_REGISTRY_ROWS:
+        raise SheetError('文件记录过多，需归档后再核对', 'capacity')
+    return count
+
+
+def _rows(client, sheet, first, last):
+    def fetch(area):
+        return _request(client, 'get', f'/sheets/v2/spreadsheets/{client.spreadsheet_token}/values/{quote(area, safe="!:")}')
+
     def cell_text(value):
         if value is None: return ''
         if isinstance(value, list):
             return ''.join(str(v.get('text', '')) if isinstance(v, dict) else str(v) for v in value)
         return str(value)
-    rows = [[cell_text(v) for v in (row or [])] for row in rows]
+
+    rows = read_rows(fetch, sheet['sheet_id'], first, last, len(HEADER))
+    rows = [[cell_text(v) for v in row] for row in rows]
     # 空表可能返回 []、[[]] 或多行 [null, ...]；这些都不是错误表头。
     while rows and not any(v.strip() for v in rows[-1]): rows.pop()
+    return rows
+
+
+def _verify_header(rows):
     if rows:
         header = [v.strip() for v in rows[0]]
         while header and not header[-1]: header.pop()
         if header != HEADER:
             raise RuntimeError('网站文件记录表头不符，请核对；不会覆盖原内容')
+
+
+def _read(client, sheet):
+    rows = _rows(client, sheet, 1, _count(sheet))
+    _verify_header(rows)
     return rows
 
 
-def _append(client, sheet, values):
-    _request(client, 'post', f'/sheets/v2/spreadsheets/{client.spreadsheet_token}/values_append',
-             params={'insertDataOption': 'INSERT_ROWS'},
-             json={'valueRange': {'range': f"{sheet['sheet_id']}!A1:E{max(2, int((sheet.get('grid_properties') or {}).get('row_count') or 1000))}",
-                                  'values': values}})
+def _last_row(client, sheet, count):
+    # 每次都重新核对表头、表尾。通常只需读末尾一小段，不能把中间空行当成追加点。
+    if count <= 256:
+        return len(_read(client, sheet))
+    header = _rows(client, sheet, 1, 1)
+    _verify_header(header)
+    end = count
+    size = 256
+    while end > 1:
+        start = max(2, end - size + 1)
+        rows = _rows(client, sheet, start, end)
+        if rows:
+            if not header:
+                raise SheetError('文件记录表缺少表头，已有内容不会被覆盖', 'invalid_read')
+            return start + len(rows) - 1
+        end, size = start - 1, MAX_ROWS
+    return len(header)
+
+
+def _append(client, sheet, values, *, reserve_result=False):
+    with REGISTRY_LOCK:
+        # 缓存里的 row_count 只代表上传当时。精确写入前重新取网格，禁用整表追加。
+        current = _sheet(client, create=False)
+        sid = current['sheet_id']
+        if not sid or sheet['sheet_id'] != sid:
+            raise SheetError('文件记录工作表已更换，请重查', 'grid')
+        count = _count(current)
+        last = _last_row(client, current, count)
+        rows = values if last else [HEADER, *values]
+        if not values or len(rows) > MAX_ROWS or any(len(r) != len(HEADER) for r in rows):
+            raise ValueError('登记行范围无效')
+        need = last + len(rows)
+        # 不在明知没有结果登记空间时启动一批真实流水。
+        if need + int(reserve_result) > MAX_REGISTRY_ROWS:
+            raise SheetError('网站文件记录已满，请先归档核对', 'capacity')
+        if need >= WARN_REGISTRY_ROWS:
+            LOG.warning("sheets stage=registry.capacity code=near_limit")
+        base = f'/sheets/v2/spreadsheets/{client.spreadsheet_token}'
+        if need > count:
+            extra = need - count
+            reply = _request(client, 'post', base + '/dimension_range',
+                             json={'dimension': {'sheetId': sid, 'majorDimension': 'ROWS', 'length': extra}})
+            if type(reply.get('addCount')) is not int or reply['addCount'] != extra:
+                raise SheetError('文件记录扩行未确认，已停止写入', 'receipt')
+        # 预防取表尾、扩行期间目标被其他人占用。写请求只发一次，任何异常都不自动重放。
+        if _rows(client, current, last + 1, need):
+            raise SheetError('文件记录表尾已变化，请重查', 'grid')
+        target = f'{sid}!A{last+1}:E{need}'
+        result = _request(client, 'put', base + '/values',
+                          json={'valueRange': {'range': target, 'values': rows}})
+        confirm_write(result, target, len(rows), len(HEADER), all_cells=True)
+        return need
 
 
 def _row(content, raw, filename, status):
@@ -101,6 +172,11 @@ def check_and_record(client, data, filename):
         content, raw = fingerprint(data)
     except Exception as exc:
         raise RuntimeError(f'读取出货文件失败：{type(exc).__name__}：{exc}') from exc
+    with REGISTRY_LOCK:
+        return _record_loaded(client, content, raw, filename)
+
+
+def _record_loaded(client, content, raw, filename):
     try:
         sheet = _sheet(client)
     except Exception as exc:
@@ -113,26 +189,28 @@ def check_and_record(client, data, filename):
     info = {'seen': bool(matches), 'generated': any(len(r) > 3 and r[3] == '已生成结果' for r in matches),
             'content': content, 'raw': raw, 'sheet': sheet}
     info.update(action_summary(matches))
+    info['near_capacity'] = len(rows) >= WARN_REGISTRY_ROWS
     if not matches:
         try:
-            _append(client, sheet, ([] if rows else [HEADER]) + [_row(content, raw, filename, '已加载')])
+            last = _append(client, sheet, [_row(content, raw, filename, '已加载')])
+            info['near_capacity'] = last >= WARN_REGISTRY_ROWS
         except Exception as exc:
             # 查询成功和写入历史失败是两种状态，不要把前者也标成未知。
-            info['record_error'] = f'保存上传记录失败：{exc}'
+            log_failure("registry.loaded", exc)
+            info['record_error'] = '保存上传记录未获确认，请先重查。'
     return info
 
 
 def record_generated(client, info, filename):
     if info.get('unknown') or info.get('generated'):
         return
-    if info.get('record_error'):
-        # 上次写入可能未提交或响应超时；重读后再决定是否需要表头。
-        sheet = _sheet(client)
-        rows = _read(client, sheet)
-        _append(client, sheet, ([] if rows else [HEADER]) + [_row(info['content'], info['raw'], filename, '已生成结果')])
-        info.pop('record_error', None)
-    else:
-        _append(client, info['sheet'], [_row(info['content'], info['raw'], filename, '已生成结果')])
+    sheet = info.get('sheet') or _sheet(client)
+    try:
+        _append(client, sheet, [_row(info['content'], info['raw'], filename, '已生成结果')])
+    except Exception as exc:
+        log_failure("registry.generated", exc)
+        raise
+    info.pop('record_error', None)
     info['generated'] = True
 
 
@@ -222,14 +300,9 @@ def record_action(client, info, filename, event):
     if info.get('unknown') or not info.get('content'):
         raise RuntimeError('文件记录不可用，无法保存分项操作状态')
     status = ACTION_PREFIX + json.dumps(event, ensure_ascii=False, separators=(',', ':'))
-    sheet = info.get('sheet')
-    if info.get('record_error') or not sheet:
-        sheet = _sheet(client)
-        rows = _read(client, sheet)
-        prefix = [] if rows else [HEADER]
-    else:
-        prefix = []
-    _append(client, sheet, prefix + [_row(info['content'], info['raw'], filename, status)])
+    sheet = info.get('sheet') or _sheet(client)
+    _append(client, sheet, [_row(info['content'], info['raw'], filename, status)],
+            reserve_result=event.get('kind') == 'archive' and event.get('state') == 'started')
     info['sheet'] = sheet
     info.pop('record_error', None)
     if event['kind'] == 'jst_generated':
