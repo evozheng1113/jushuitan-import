@@ -289,6 +289,8 @@ def _expand_xh_range(tokens):
          → ['A-XH-8-11-11', 'A-XH-8-11-12', ..., 'A-XH-8-11-20']  (10 条)
        无 '至' 则原样返回 (只保留 XH 行).
     """
+    # 兼容同一行的「起号 至 止号」，沿用下面同前缀的范围校验。
+    tokens = [part.strip() for t in tokens if t for part in _re_fp.split(r'(至)', t) if part.strip()]
     if '至' not in tokens:
         return [t for t in tokens if t and _re_fp.search(r'[A-Za-z]-XH-', t)]
 

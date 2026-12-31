@@ -4,6 +4,11 @@
 """
 import openpyxl, math, re, os, subprocess, shutil, zipfile
 from datetime import datetime, date
+from order_numbers import restore_order_date, with_factory
+
+
+# 培育工厂原先接受任意三段数字（含非日期的老编号），不要用销售表的严格规则收窄它。
+_FACTORY_NUMBER = r'\d+-\d+-\d+'
 
 
 def _safe_copy(src, dst):
@@ -209,6 +214,7 @@ def _normalize_order(s):
 
 
 def _unwrap_datetime_order(v):
+    v = restore_order_date(v)
     if isinstance(v, (datetime, date)):
         y = v.year
         if 2000 <= y < 2050:
@@ -273,7 +279,7 @@ def parse_A(excel_path, pt_price, au_price, sheet_name=None, **kw):
 def _aggregate_A(ws, rows, pt_price, au_price):
     r0 = rows[0]
     no = int(ws.cell(row=r0, column=1).value)
-    order = ws.cell(row=r0, column=3).value
+    order = restore_order_date(ws.cell(row=r0, column=3).value)
     invoice = ws.cell(row=r0, column=4).value
     cert = ws.cell(row=r0, column=5).value
     style = ws.cell(row=r0, column=6).value or ''
@@ -300,7 +306,7 @@ def _aggregate_A(ws, rows, pt_price, au_price):
         cat = '退还'
     elif '旧金回收' in str(cert or ''):
         cat = '旧金回收'
-    elif order_str.startswith('2026-'):
+    elif re.match(r'^20\d{2}-', order_str):
         cat = '现货'
     elif re.search(r'[A-Z]-XH-', order_str.upper()):
         # v22.7: C 列含 A-XH- / B-XH- ... 即 XH 单号 (可能换行分隔多个)
@@ -368,7 +374,7 @@ def _aggregate_A(ws, rows, pt_price, au_price):
             o += _num(ws.cell(row=r, column=27).value)
         cost = math.ceil(gold_cost + s + g + l + z + o)
 
-    fly_key = f'A-{order_str.strip()}' if cat == '客户单' and order else None
+    fly_key = with_factory('A', order_str.strip()) if cat == '客户单' and order else None
     return {'no': no, 'rows': rows, '类别': cat, '下单编号': order, '单号': invoice, '证书编号': cert,
             '品名': style, '成色': material, '件数': qty, '金价': gp, '镶嵌成本': cost,
             '总重': total_weight,
@@ -473,7 +479,7 @@ def parse_B(excel_path, sheet_name=None, **kw):
         elif re.match(r'^[A-Z]-XH-.+$', inv):
             # v20: {工厂code}-XH-* 是工厂下单出的现货 (A=雅希 B=二厂 D=黛宝 E=猛哥)
             cat = '现货'
-        elif re.match(r'^\d+-\d+-\d+$', inv) or re.match(r'^B-\d+-\d+-\d+$', inv):
+        elif re.fullmatch(r'(?:B-)?' + _FACTORY_NUMBER, inv, re.I):
             cat = '客户单'
         elif inv.lower().startswith('tb'):
             cat = '客户单'
@@ -488,10 +494,8 @@ def parse_B(excel_path, sheet_name=None, **kw):
             # 现货 XH 单号 = 匹配成品新单的键 (完整 inv)
             fly_key = inv
         elif cat == '客户单':
-            if inv.startswith('B-'):
-                fly_key = inv
-            elif re.match(r'^\d+-\d+-\d+$', inv):
-                fly_key = f'B-{inv}'
+            if inv.upper().startswith('B-') or re.fullmatch(_FACTORY_NUMBER, inv):
+                fly_key = with_factory('B', inv)
             else:
                 fly_key = inv
         items.append({'no': no, 'rows': [r], '类别': cat, '品名': pinming, '单号': invoice,
@@ -577,7 +581,7 @@ def parse_D(excel_path, pt_price, au_price, **kw):
             continue
         no = int(a)
         barcode = ws.cell(row=r, column=col_条码).value
-        kuanhao = ws.cell(row=r, column=col_款).value
+        kuanhao = restore_order_date(ws.cell(row=r, column=col_款).value)
         name = ws.cell(row=r, column=col_名).value
         material = ws.cell(row=r, column=col_成).value
         total_weight = ws.cell(row=r, column=col_总重).value
@@ -597,8 +601,8 @@ def parse_D(excel_path, pt_price, au_price, **kw):
         has_main_stone = bool(main_stone_no)
         if re.match(r'^[A-Z]-XH-.+$', ks):
             cat, fly_key = '现货', ks
-        elif re.match(r'^\d+-\d+-\d+$', ks):
-            cat, fly_key = '客户单', f'D-{ks}'
+        elif re.fullmatch(r'(?:D-)?' + _FACTORY_NUMBER, ks, re.I):
+            cat, fly_key = '客户单', with_factory('D', ks)
         elif ks == '成品款式' or not ks:
             # 款号"成品款式" = 现货 (用证书号做匹配键, 兜底用条码号)
             cat, fly_key = '现货', cert
@@ -662,7 +666,7 @@ def write_D(excel_path, items, out_path):
 
 
 # ============ 工厂 E: 猛哥 ============
-ORDER_LIKE = re.compile(r'^\d+-+\d+-+\d+$')
+ORDER_LIKE = re.compile(r'^(?:E-)?\d+-+\d+-+\d+$', re.I)
 BATCH_LIKE = re.compile(r'^([A-Za-z]+\d+)[-—]?$')
 
 
@@ -739,6 +743,7 @@ def parse_E(excel_path, pt_price, au_price, sheet_name=None, default_material=No
             code_val = ws.cell(row=r, column=COL['编码']).value
             if code_val:
                 b = code_val
+        b = restore_order_date(b)
         b_str = str(b or '').strip()
         c_cell = ws.cell(row=r, column=COL['品名']).value
         d_cell = ws.cell(row=r, column=COL['成色']).value
@@ -762,7 +767,7 @@ def parse_E(excel_path, pt_price, au_price, sheet_name=None, default_material=No
                     no = '19楼'
 
         if no is None:
-            if b_str and ORDER_LIKE.match(b_str):
+            if b_str and ORDER_LIKE.fullmatch(_normalize_order(b_str)):
                 auto_no_counter += 1
                 no = f"自动-{auto_no_counter}"
             elif c_cell and d_cell:
@@ -850,8 +855,8 @@ def parse_E(excel_path, pt_price, au_price, sheet_name=None, default_material=No
             cat, fly_key, customer = '现货', invoice_s, '现货'
         elif not invoice_s:
             cat, fly_key, customer = '现货', None, '现货'
-        elif ORDER_LIKE.match(invoice_s):
-            cat, fly_key, customer = '客户单', f'E-{normalized}', None
+        elif ORDER_LIKE.fullmatch(normalized):
+            cat, fly_key, customer = '客户单', with_factory('E', normalized), None
         else:
             cat, fly_key, customer = '客户单', invoice_s, None
 

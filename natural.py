@@ -17,6 +17,7 @@ from openpyxl.styles import PatternFill
 import requests
 from openpyxl.utils import range_boundaries, get_column_letter
 from sheet_ranges import checked_data, read_rows, sheet_bounds
+from order_numbers import F_ORDER, restore_order_date
 
 GIA_TOKEN = 'EkKhsOyrDhwHlDtH2vqcI0VQn1c'
 FEISHU_BASE = 'https://open.feishu.cn/open-apis'
@@ -505,7 +506,7 @@ def parse_daibao(xlsx_path, au_price, pt_price):
     for r in range(6, ws.max_row + 1):
         a = ws.cell(row=r, column=1).value
         if not isinstance(a, (int, float)): break
-        kuanhao = ws.cell(row=r, column=2).value
+        kuanhao = restore_order_date(ws.cell(row=r, column=2).value)
         cert    = ws.cell(row=r, column=5).value
         ring    = ws.cell(row=r, column=7).value
         name    = ws.cell(row=r, column=8).value
@@ -555,13 +556,13 @@ def _find_last_batch_range(ws):
 def _buxin_order(value):
     """订单号只去首尾空格、统一横线、合并连敲的杠：' f--11-12-1 ' → 'F-11-12-1'。
        中间夹空格（'F-11-2 1-8'）不拼接，原样交给飞书精确查询报错，免得拼成另一张单。"""
-    s = str(value or '').strip().replace('—', '-').replace('－', '-')
+    s = str(restore_order_date(value) or '').strip().replace('—', '-').replace('－', '-')
     s = re.sub(r'-+', '-', s).strip('-')
-    return s.upper() if re.fullmatch(r'[Ff]-\d{1,2}-\d{1,2}-\d+', s) else s
+    return s.upper() if F_ORDER.fullmatch(s) else s
 
 
 def _is_buxin_order(order):
-    return bool(re.fullmatch(r'F-\d{1,2}-\d{1,2}-\d+', order or ''))
+    return bool(F_ORDER.fullmatch(order or ''))
 
 
 def _buxin_tail_customer(ws, r):
@@ -685,7 +686,7 @@ def parse_menggou(xlsx_path, au_price, pt_price):
         d = ws.cell(row=r, column=4).value       # D 品名
 
         a_str = str(a or '').strip()
-        b_str = str(b or '').strip()
+        b_str = str(restore_order_date(b) or '').strip()
 
         # 只处理真诚部门 (v28: 现在也识别真诚现货 E-ZC-*)
         if a_str != '19楼': continue    # 不是真诚部门 → 培育部门老流程管
@@ -803,7 +804,7 @@ def parse_erchang(xlsx_path, au_price, pt_price):
         if not isinstance(a, (int, float)):
             continue
         c = ws.cell(row=r, column=3).value
-        c_str = str(c or '').strip()
+        c_str = str(restore_order_date(c) or '').strip()
         if not c_str:
             continue
 

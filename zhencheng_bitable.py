@@ -21,6 +21,7 @@
 import re, time
 from feishu_client import FeishuClient, load_credentials
 from natural import _norm_code
+from order_numbers import BARE_ORDER, F_ORDER, MENGGE_ORDER, ORDER_BODY, with_factory
 
 # 一张正经证书（与 natural._SINGLE_CERT 一致）；布心证书栏偶尔写「中号镭射」或两张证书
 _SINGLE_CERT = re.compile(r'^(?:GIA|IGI|LG)?[\s_-]*\d{6,}(?:\.0)?(?:-\d{1,2})?$', re.IGNORECASE)
@@ -166,7 +167,7 @@ def _mengge_order_variants(order):
     if not s or re.match(r'^[A-Za-z]-(?:ZC|XH)-', s, re.I):
         return []  # 现货编号不当成客户单
     variants = [s]
-    if re.fullmatch(r'\d{1,2}-\d{1,2}-\d+', s):
+    if BARE_ORDER.fullmatch(s):
         variants.append('ZC-E-' + s)
     return variants
 
@@ -174,7 +175,7 @@ def _mengge_order_variants(order):
 def _daibao_order_number(order):
     """只清理黛宝订单中的部门标签，完整保留 D 前缀、日期与尾号。"""
     value = str(order or '').replace('真诚', '').strip()
-    return value if re.fullmatch(r'D-\d{1,2}-\d{1,2}-\d+', value) else None
+    return with_factory('D', value) if re.fullmatch(r'(?:D-)?' + ORDER_BODY, value, re.I) else None
 
 
 def _buxin_order_number(item):
@@ -182,12 +183,12 @@ def _buxin_order_number(item):
     if item.get('_工厂') != '布心':
         return None
     value = str(item.get('下单单号') or '').strip()
-    return value if re.fullmatch(r'F-\d{1,2}-\d{1,2}-\d+', value) else None
+    return value.upper() if F_ORDER.fullmatch(value) else None
 
 
 def _looks_like_order(order):
     s = str(order or '').strip()
-    return bool(re.fullmatch(r'(?:ZC-E-)?\d{1,2}-\d{1,2}-\d+', s)
+    return bool(MENGGE_ORDER.fullmatch(s)
                 or re.search(r'\d{1,2}[./月]\d{1,2}', s))
 
 

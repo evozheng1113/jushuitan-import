@@ -6,6 +6,7 @@ v9: 1) 工厂账单主石重/副石重优先
     5) 天然钻石单子: 商品名称前加 "天然"
 """
 import openpyxl
+from order_numbers import with_factory
 import os
 import re
 
@@ -157,7 +158,7 @@ def build_row_from_item(item, factory_code, feishu_cert,
         order = item.get('下单编号') or item.get('单号')
         if order and factory_code != 'D':
             norm_order = _normalize_dashes(str(order).strip())
-            code = f'{factory_code}-{norm_order}'
+            code = with_factory(factory_code, norm_order)
         else:
             code = None
 

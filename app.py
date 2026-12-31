@@ -26,7 +26,7 @@ st.set_page_config(page_title="聚水潭入库生成", page_icon="💎", layout=
 
 st.title("💎 聚水潭入库 Excel 生成")
 st.caption("上传出货单 → 核对金价 → 生成文件或同步成本")
-st.caption("版本：2026.12.29.1 · 大表分段核对，工厂流水单独确认归档结果")
+st.caption("版本：2026.12.31.1 · 支持2027年月单号（如 A-2701-01-1）与跨年识别")
 
 # ---------------- 飞书工具 ----------------
 def _fetch_after_update(client, key, target_cost, max_wait=4):
@@ -622,7 +622,7 @@ FACTORY_HINTS = [
     ('倾城', 'B'), ('倾诚', 'B'), ('JC', 'B'),
     ('真诚出货单', 'B'),   # 二厂 天然钻单 (真诚部门, 文件名唯一识别)
     ('郑总', 'E'), ('天然钻石', 'E'),
-    ('008-', 'D'), ('SG2026', 'D'), ('-SG', 'D'), ('黛宝', 'D'),
+    ('008-', 'D'), (re.compile(r'SG20\d{2}'), 'D'), ('-SG', 'D'), ('黛宝', 'D'),
     ('ZC', 'BUXIN'),        # 布心 (培育 ZC2026年出货 / 天然 ZC26年出货, 靠内容分辨天然/培育)
 ]
 
@@ -630,7 +630,8 @@ FACTORY_HINTS = [
 def auto_detect_factory(filename):
     name = os.path.basename(filename)
     for keyword, code in FACTORY_HINTS:
-        if keyword in name:
+        matched = keyword in name if isinstance(keyword, str) else keyword.search(name)
+        if matched:
             return code
     return None
 
@@ -1567,7 +1568,7 @@ with st.expander("ℹ️ 使用说明"):
 **自动识别工厂关键词**:
 - A 雅希: 含「郑国远」「雅希」「广州」
 - B 倾诚: 含「倾城」「倾诚」「JC」
-- D 黛宝: 含「黛宝」「008-」「SG2026」
+- D 黛宝: 含「黛宝」「008-」「-SG」或 SG 加四位年份（如 SG2026、SG2027）
 - E 猛哥: 含「郑总」「天然钻石」
 
 **查飞书** 勾选后, 系统会根据下单单号 / 证书编号去飞书读:

@@ -4,6 +4,7 @@ import json
 import re
 from collections import defaultdict
 import requests
+from order_numbers import BARE_ORDER, F_ORDER
 
 MARKER_FIELD = '布心成本同步记录'
 
@@ -72,8 +73,8 @@ def prepare_matches(client, items, fields, app, table):
             if order:
                 if not order_field:
                     raise ValueError('飞书缺少下单单号字段')
-                is_f = bool(re.fullmatch(r'F-\d{1,2}-\d{1,2}-\d+', order, re.I))
-                bare = bool(re.fullmatch(r'\d{1,2}-\d{1,2}-\d+', order))
+                is_f = bool(F_ORDER.fullmatch(order))
+                bare = bool(BARE_ORDER.fullmatch(order))
                 if not is_f and not bare:
                     raise ValueError(f'订单号 {order} 不是 F 编号或过渡期日期编号，请核对')
                 if bare and not factory_field:
