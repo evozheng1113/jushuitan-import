@@ -16,7 +16,33 @@ import requests
 
 # 飞书 Base 表定位 (这两个 ID 不算敏感, 单独看没用)
 APP_TOKEN = 'LvnrbfG64areQPsccHYcXmf7njd'   # 珠宝销售副本
-TABLE_ID = 'tbl2GcSHhDqgQzv7'               # 收支表
+TABLE_ID = 'tbl2GcSHhDqgQzv7'               # 2026 及以前
+SALES_TABLES = {
+    'tblfappbvSg9Kqv6': '收支表2027',
+    TABLE_ID: '收支表2026',
+}
+
+
+def unique_sales_hit(data, field):
+    """只有完整、唯一的查询结果可以决定写入位置。"""
+    page = data.get('data')
+    if (isinstance(page, dict) and page.get('total') == 0
+            and page.get('has_more') is False and page.get('items') is None):
+        return None
+    if not isinstance(page, dict) or not isinstance(page.get('items'), list):
+        raise ValueError(f'{field} 查询结果不完整，暂不写入')
+    items = page['items']
+    if page.get('has_more') or len(items) > 1 or page.get('total', len(items)) > 1:
+        raise ValueError(f'{field} 命中多条，请核对，暂不写入')
+    if page.get('total', len(items)) != len(items):
+        raise ValueError(f'{field} 查询数量不符，暂不写入')
+    if not items:
+        return None
+    record = items[0]
+    if (not isinstance(record, dict) or not isinstance(record.get('record_id'), str)
+            or not record['record_id'].strip() or not isinstance(record.get('fields'), dict)):
+        raise ValueError(f'{field} 返回的记录不完整，暂不写入')
+    return record
 
 
 def load_credentials():
@@ -208,6 +234,8 @@ class FeishuClient:
                 f"飞书 records/search 失败 field={field_name!r} value={value!r} "
                 f"code={code} msg={data.get('msg')!r}"
             )
+        if app_token == APP_TOKEN and table_id in SALES_TABLES:
+            return unique_sales_hit(data, field_name)
         items = data.get('data', {}).get('items', []) or []
         return items[0] if items else None
 
@@ -215,7 +243,10 @@ class FeishuClient:
         return self.find_by_field(app_token, table_id, '下单单号', order_number)
 
     def find_by_cert(self, app_token, table_id, cert):
-        # 飞书"证书编码"字段, 兜底用
+        # 两张收支表均只有证书编码。查询失败不能当作无命中。
+        if app_token == APP_TOKEN and table_id in SALES_TABLES:
+            return self.find_by_field(app_token, table_id, '证书编码', cert)
+        # 其他文档保留原有候选字段。
         for fname in ('证书编码', '证书编号'):
             try:
                 rec = self.find_by_field(app_token, table_id, fname, cert)
@@ -227,7 +258,44 @@ class FeishuClient:
                 continue
         return None
 
-    # ============ 写入 (网站默认不调, 但保留) ============
+    def find_sales_record(self, order_number, cert=None):
+        """优先单号，证书兜底。两种键都有时也要排除指向其他记录的情况。"""
+        hits = {}
+        for value, search in ((order_number, self.find_by_order_number),
+                              (cert, self.find_by_cert)):
+            key = str(value or '').strip()
+            if not key:
+                continue
+            for table_id, title in SALES_TABLES.items():
+                try:
+                    rec = search(APP_TOKEN, table_id, key)
+                except Exception as exc:
+                    raise RuntimeError(f'{title}：{exc}') from exc
+                if rec:
+                    hits.setdefault((table_id, rec['record_id']), rec)
+            if len(hits) > 1:
+                names = '、'.join(dict.fromkeys(SALES_TABLES[t] for t, _ in hits))
+                raise ValueError(f'{names} 单号或证书命中多条，请核对，暂不写入')
+        if not hits:
+            return None
+        (table_id, _), rec = next(iter(hits.items()))
+        return dict(rec, table_id=table_id)
+
+    def get_sales_record(self, table_id, record_id):
+        if table_id not in SALES_TABLES or not record_id:
+            raise ValueError('收支表或记录编号无效')
+        url = (f'https://open.feishu.cn/open-apis/bitable/v1/apps/{APP_TOKEN}'
+               f'/tables/{table_id}/records/{record_id}')
+        headers = self._headers()
+        data = self._read_json(lambda: requests.get(url, headers=headers, timeout=10),
+                               '读回收支表记录')
+        rec = (data.get('data') or {}).get('record') or {}
+        if (data.get('code') != 0 or rec.get('record_id') != record_id
+                or not isinstance(rec.get('fields'), dict)):
+            raise RuntimeError('未读回指定收支表记录')
+        return rec
+
+    # ============ 写入 ============
     def update_record(self, app_token, table_id, record_id, fields):
         url = (f'https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}'
                f'/tables/{table_id}/records/{record_id}')

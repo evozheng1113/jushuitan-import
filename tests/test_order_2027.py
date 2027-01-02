@@ -191,10 +191,10 @@ class Orders(unittest.TestCase):
             item = {'no': 1, '_工厂': factory, '下单单号': key, '款号': key, '镶嵌成本': 15}
             rec = {'record_id': 'new', 'fields': {}}
             for conflict in (False, True):
-                hits = [{'new': rec}, {'other': rec} if conflict else {}]
+                hits = [{'new': rec}, {}, {'other': rec} if conflict else {}]
                 with patch.object(zc, '_daibao_find_exact', side_effect=hits) as find:
                     res = zc.sync_zhencheng_costs(client, [item], dry_run=True)
-                self.assertEqual([c.args[-1] for c in find.call_args_list], [[key], [key]])
+                self.assertEqual([c.args[-1] for c in find.call_args_list], [[key], [key], [key]])
                 self.assertEqual(bool(res['errors']), conflict)
                 self.assertEqual(res['matched'], 0 if conflict else 1)
                 client.update_record.assert_not_called()
@@ -208,7 +208,7 @@ class Orders(unittest.TestCase):
     def test_factory_hint_order_and_version(self):
         # 仅执行页面的工厂判定，避免导入 Streamlit 入口触发页面动作。
         src = (Path(__file__).resolve().parents[1] / 'app.py').read_text()
-        self.assertIn('版本：2026.12.31.1 · 支持2027年月单号（如 A-2701-01-1）与跨年识别', src)
+        self.assertIn('版本：2027.01.01.1 · 兼容27年新收支表与旧收支表双表精准回填', src)
         nodes = [node for node in ast.parse(src).body
                  if (isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == 'FACTORY_HINTS')
                  or (isinstance(node, ast.FunctionDef) and node.name == 'auto_detect_factory')]

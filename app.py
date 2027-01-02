@@ -10,7 +10,7 @@ from datetime import datetime
 import factories
 import jushuitan_import as jst
 import natural  # 天然钻 (v19)
-from feishu_client import FeishuClient, APP_TOKEN, TABLE_ID, load_credentials
+from feishu_client import FeishuClient, APP_TOKEN, SALES_TABLES, load_credentials
 
 # 培育钻 code(A/B/D/E) → natural.py 里对应的天然钻工厂名
 NATURAL_FACTORY_MAP = {
@@ -26,10 +26,10 @@ st.set_page_config(page_title="聚水潭入库生成", page_icon="💎", layout=
 
 st.title("💎 聚水潭入库 Excel 生成")
 st.caption("上传出货单 → 核对金价 → 生成文件或同步成本")
-st.caption("版本：2026.12.31.1 · 支持2027年月单号（如 A-2701-01-1）与跨年识别")
+st.caption("版本：2027.01.01.1 · 兼容27年新收支表与旧收支表双表精准回填")
 
 # ---------------- 飞书工具 ----------------
-def _fetch_after_update(client, key, target_cost, max_wait=4):
+def _fetch_after_update(client, table_id, record_id, target_cost, max_wait=4):
     """v14.2: 写完镶嵌成本后, 轮询飞书等公式刷新, 返回 (record, 是否成功刷新)
     判断标准: 镶嵌成本字段已经变成 target_cost, 再等 0.5s 让利润公式算完
     """
@@ -37,7 +37,7 @@ def _fetch_after_update(client, key, target_cost, max_wait=4):
     last_rec = None
     while time.time() < deadline:
         try:
-            rec = client.find_by_order_number(APP_TOKEN, TABLE_ID, key)
+            rec = client.get_sales_record(table_id, record_id)
         except Exception:
             rec = None
         if rec:
@@ -46,10 +46,12 @@ def _fetch_after_update(client, key, target_cost, max_wait=4):
             if current_cost is not None and abs(current_cost - target_cost) < 0.5:
                 time.sleep(0.5)
                 try:
-                    rec3 = client.find_by_order_number(APP_TOKEN, TABLE_ID, key)
+                    rec3 = client.get_sales_record(table_id, record_id)
                 except Exception:
                     rec3 = None
-                return (rec3 or rec, True)
+                confirmed = client.get_number(rec3['fields'].get('镶嵌成本')) if rec3 else None
+                if confirmed is not None and abs(confirmed - target_cost) < 0.5:
+                    return (rec3, True)
         time.sleep(0.5)
     return (last_rec, False)
 
@@ -870,15 +872,15 @@ def run_natural_workflow(in_path, uploaded_name, factory_name, pt, au, gia_month
             '_data': data,
         })
 
-    # v23: 同步镶嵌成本到真诚部门多维表格 (绑定"同步今日成本到飞书"复选框)
+    # v23: 同步镶嵌成本到对应销售表 (绑定"同步今日成本到飞书"复选框)
     if sync_feishu:
         try:
             from feishu_client import FeishuClient, load_credentials
             from zhencheng_bitable import sync_zhencheng_costs
 
-            # v28: 只同步"客户单"到真诚多维表, 现货 (E-ZC-*) 走真诚成品新单 sheet
+            # v28: 只同步"客户单"到对应销售表, 现货 (E-ZC-*) 走真诚成品新单 sheet
             bitable_items = [it for it in items if it.get('类别') != '部门-真诚-现货']
-            st.subheader(f"🔗 同步镶嵌成本到真诚多维表 ({len(bitable_items)} 件客户单)")
+            st.subheader(f"🔗 同步客户单镶嵌成本（命中表见每条详情） ({len(bitable_items)} 件客户单)")
             with st.spinner("正在匹配订单并同步成本…"):
                 app_id, app_secret = load_credentials()
                 bitable_client = FeishuClient(app_id, app_secret)
@@ -904,7 +906,8 @@ def run_natural_workflow(in_path, uploaded_name, factory_name, pt, au, gia_month
                     line = (f"{ico} #{d.get('no')} 证书={d.get('cert') or '空'} "
                             f"客户={d.get('name') or '空'}")
                     if d.get('matched_by'):
-                        line += f" 靠[{d['matched_by']}]命中"
+                        action = '已写入' if d.get('status') == 'updated' else '命中'
+                        line += f" {action}[{d['matched_by']}]"
                     if d.get('cost') is not None:
                         line += f" 成本={d['cost']}"
                     if d.get('profit') is not None:
@@ -972,7 +975,7 @@ def run_natural_workflow(in_path, uploaded_name, factory_name, pt, au, gia_month
 
         except Exception as e:
             track_cost(len([it for it in items if it.get("类别") != "部门-真诚-现货"]))
-            st.error(f"❌ 同步真诚多维表失败: {e}")
+            st.error(f"❌ 同步客户单镶嵌成本失败: {e}")
             with st.expander("详细错误"):
                 st.code(traceback.format_exc())
 
@@ -980,7 +983,7 @@ def run_natural_workflow(in_path, uploaded_name, factory_name, pt, au, gia_month
             sync_zhencheng_finished_items(items)
 
     else:
-        st.info(f"ℹ️ 有 {len(items)} 件可同步到真诚多维表 "
+        st.info(f"ℹ️ 有 {len(items)} 件可同步到飞书销售表 "
                 f"(勾选「✏️ 同步今日成本到飞书」后才写入)")
 
     # v24.2: 工厂单完成文件 (原表追加 4 列: 总镶嵌成本/客户名/利润/利润率)
@@ -1153,7 +1156,9 @@ def run_one():
                 placeholder.code('\n'.join(detail_lines), language=None)
 
             for i, c in enumerate(clients):
-                key = c.get('飞书匹配键')
+                order = str(c.get('飞书匹配键') or '').strip()
+                cert = str(c.get('证书编号') or '').strip()
+                key = order or cert
                 if not key:
                     feishu_miss.append((c['no'], '无匹配键'))
                     append(f"  ✗ #{c['no']} 无飞书匹配键")
@@ -1161,9 +1166,7 @@ def run_one():
                     continue
                 # 查
                 try:
-                    rec = _client.find_by_order_number(APP_TOKEN, TABLE_ID, key)
-                    if not rec and c.get('证书编号'):
-                        rec = _client.find_by_cert(APP_TOKEN, TABLE_ID, str(c['证书编号']).strip())
+                    rec = _client.find_sales_record(order, cert)
                 except Exception as e:
                     feishu_miss.append((c['no'], f'API 错: {e}'))
                     append(f"  ✗ #{c['no']} {key}: API 错 {e}")
@@ -1175,7 +1178,9 @@ def run_one():
                     progress.progress((i + 1) / len(clients))
                     continue
 
+                c['_table_id'] = rec['table_id']
                 c['_record_id'] = rec['record_id']
+                table_title = SALES_TABLES[c['_table_id']]
                 fields = rec['fields']
                 customer = _client.get_text(fields.get('客户名称'))
                 c['飞书客户名'] = customer
@@ -1225,14 +1230,14 @@ def run_one():
                             update_fields['裸钻成本'] = 0
 
                     try:
-                        res = _client.update_record(APP_TOKEN, TABLE_ID,
+                        res = _client.update_record(APP_TOKEN, c['_table_id'],
                                                     c['_record_id'], update_fields)
                         if res.get('code') == 0:
                             write_ok += 1
                             if not is_refunded:
                                 # v14.2: 轮询飞书直到公式刷新拿最新利润
                                 fresh, fresh_ok = _fetch_after_update(
-                                    _client, key, final_cost, max_wait=4)
+                                    _client, c['_table_id'], c['_record_id'], final_cost, max_wait=4)
                                 if fresh:
                                     c['飞书利润'] = _client.get_number(
                                         fresh['fields'].get('利润'))
@@ -1265,7 +1270,8 @@ def run_one():
                     mark = '⚠'
 
                 cost_part = f"¥{final_cost}" if sync_feishu else f"飞书¥{int(existing_cost)}"
-                line = (f"  {mark} #{c['no']} {key} → {customer or '?'}  "
+                action = '命中' if not sync_feishu else ('写入失败' if write_failed else '已写入')
+                line = (f"  {mark} #{c['no']} {key} → [{action} {table_title}] {customer or '?'}  "
                         f"{cost_part}{note}  利润={profit_str} 利润率={rate_str}")
                 if debug_mode and sync_feishu:
                     # 诊断: 显示 record_id + 写入 payload + 飞书返回
@@ -1285,7 +1291,10 @@ def run_one():
                 if accumulated: summary += f" | 叠加 {accumulated}"
                 if refunded: summary += f" | 已退款 {refunded}"
                 if write_fails: summary += f" | 失败 {len(write_fails)}"
-            st.success(summary)
+            if feishu_miss or write_fails:
+                st.warning(f'{summary} | 未匹配或需核对 {len(feishu_miss)}')
+            else:
+                st.success(summary)
 
         if sync_feishu:
             track_cost(len(clients), write_ok)

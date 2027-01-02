@@ -19,7 +19,7 @@
 后者是多维表设计问题, 不在同步侧解决 (跟聚水潭输出策略一致).
 """
 import re, time
-from feishu_client import FeishuClient, load_credentials
+from feishu_client import FeishuClient, load_credentials, APP_TOKEN, SALES_TABLES, unique_sales_hit
 from natural import _norm_code
 from order_numbers import BARE_ORDER, F_ORDER, MENGGE_ORDER, ORDER_BODY, with_factory
 
@@ -290,7 +290,7 @@ def sync_zhencheng_costs(client, items, dry_run=False):
     }
 
     # 黛宝模板同时含天然/培育，模板名称不决定业务表。
-    # 布心带 F 订单号的单子（2026-11 下旬起）也和别的工厂一样记在销售表，按下单单号在两张表里找唯一一条。
+    # 布心带 F 订单号的单子（2026-11 下旬起）也和别的工厂一样记在销售表，按下单单号在三张表里找唯一一条。
     daibao_items = [it for it in items if it.get('_工厂') == '黛宝' or _buxin_order_number(it)]
     if daibao_items:
         routed = _sync_daibao_sales(client, daibao_items, dry_run)
@@ -578,9 +578,9 @@ def probe_zhencheng_table(client, sample_size=3):
 
 
 
-# 黛宝的准确单号/证书可能位于两个销售表，先查完再决定唯一写入位置。
+# 黛宝的准确单号/证书可能位于三张销售表，先查完再决定唯一写入位置。
 _DAIBAO_SALES_TABLES = (
-    ('珠宝销售副本·收支表', 'LvnrbfG64areQPsccHYcXmf7njd', 'tbl2GcSHhDqgQzv7'),
+    *((title, APP_TOKEN, table_id) for table_id, title in SALES_TABLES.items()),
     ('真诚多维表', ZHENCHENG_APP_TOKEN, ZHENCHENG_TABLE_ID),
 )
 
@@ -608,12 +608,8 @@ def _daibao_find_exact(client, app, table, field, values):
         data = response.json()
         if data.get('code') != 0:
             raise RuntimeError(f'查询 {field} 失败：{data.get("code")} {data.get("msg")}')
-        page = data.get('data') or {}
-        records = page.get('items') or []
-        if page.get('has_more') or len(records) > 1:
-            raise ValueError(f'{field}={value} 命中多条，暂不写入')
-        for record in records:
-            if not record.get('record_id'): raise ValueError('查询结果缺少记录编号')
+        record = unique_sales_hit(data, field)
+        if record:
             found[record['record_id']] = record
     return found
 
@@ -636,7 +632,7 @@ def _sync_daibao_sales(client, items, dry_run=False):
         no = item.get('no')
         buxin_order = _buxin_order_number(item)
         order = buxin_order or _daibao_order_number(item.get('款号') or item.get('下单编号') or item.get('单号'))
-        # 布心有 F 订单号就只按下单单号匹配（用户 2026-12-02 定），不再拿证书去两张表各查十来种写法（太慢）
+        # 布心有 F 订单号就只按下单单号匹配（用户 2026-12-02 定），不再拿证书去三张表各查十来种写法（太慢）
         certs = [] if buxin_order else _daibao_cert_variants(item.get('证书号') or item.get('证书编号'))
         label = (f"{order} {item.get('款号') or ''}".strip() if buxin_order else
                  order or str(item.get('款号') or ''))
@@ -648,6 +644,8 @@ def _sync_daibao_sales(client, items, dry_run=False):
             for title, app, table, meta in tables:
                 of = _pick_field(meta, ['下单单号', '下单编号', '订单编号'])
                 cf = _pick_field(meta, CERT_FIELD_CANDIDATES)
+                if (order and not of) or (certs and not cf):
+                    raise ValueError(f'{title} 缺少查重字段，暂不写入')
                 by_order = _daibao_find_exact(client, app, table, of, [order]) if of and order else {}
                 by_cert = _daibao_find_exact(client, app, table, cf, certs) if cf and certs else {}
                 combined = dict(by_order, **by_cert)
@@ -664,9 +662,9 @@ def _sync_daibao_sales(client, items, dry_run=False):
                             raise ValueError(f'{title} 这单已有镶嵌成本 {current:g}，没有覆盖，请人工核对')
                     via = f'{title}：' + ('下单单号=' + order if rid in by_order else '证书=' + str(item.get('证书号') or ''))
                     matches.append((app, table, rid, cost_field, meta, via))
-            if len(matches) > 1: raise ValueError('两张销售表均命中，请核对归属，暂不写入')
+            if len(matches) > 1: raise ValueError('多张销售表同时命中，请核对归属，暂不写入')
             if not matches:
-                detail.update(status='not_found', reason='两张销售表均未找到准确单号或证书（已兼容 zc 标签、LG 前缀）')
+                detail.update(status='not_found', reason='三张销售表均未找到准确单号或证书（已兼容 zc 标签、LG 前缀）')
                 result['not_found'].append(label)
                 result['details'].append(detail)
                 continue
@@ -686,7 +684,7 @@ def _sync_daibao_sales(client, items, dry_run=False):
             continue
         result['matched'] += 1
         cost = item['镶嵌成本']
-        detail.update(matched_by=via, record_id=rid, cost=cost)
+        detail.update(matched_by=via, table_id=table, record_id=rid, cost=cost)
         if dry_run:
             detail['status'] = 'would_update'
         else:
@@ -699,6 +697,8 @@ def _sync_daibao_sales(client, items, dry_run=False):
                 # 写入成功与利润回读分开；回读失败不误报成本写入失败。
                 try:
                     refreshed = _get_record_by_id(client, app, table, rid) or {}
+                    if refreshed.get('record_id') != rid:
+                        raise ValueError('未读回指定销售记录')
                     fields = refreshed.get('fields') or {}
                     for key, candidates, item_key in [('profit', PROFIT_FIELD_CANDIDATES, '飞书利润'),
                                                        ('rate', RATE_FIELD_CANDIDATES, '飞书利润率')]:
